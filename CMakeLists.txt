@@ -36,18 +36,20 @@ if(NOT WIN32)
     find_package(Threads REQUIRED)
 endif()
 
-add_library(xmpp_platform STATIC src/xp_platform.c)
+add_library(xmpp_platform STATIC src/xp_platform.c src/xp_io.c)
 target_include_directories(xmpp_platform PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_include_directories(xmpp_platform PRIVATE src)
-if(NOT WIN32)
+if(WIN32)
+    target_link_libraries(xmpp_platform PRIVATE ws2_32 bcrypt)
+else()
     target_link_libraries(xmpp_platform PUBLIC Threads::Threads)
 endif()
 xp_enable_warnings(xmpp_platform)
 
 install(TARGETS xmpp_platform ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
-install(FILES include/xmpp_platform.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES include/xmpp_platform.h include/xmpp_io.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
 if(XP_BUILD_TESTS)
     enable_testing()
@@ -55,4 +57,9 @@ if(XP_BUILD_TESTS)
     target_link_libraries(test_platform PRIVATE xmpp_platform)
     add_test(NAME xp_platform COMMAND test_platform)
     xp_enable_warnings(test_platform)
+
+    add_executable(test_io tests/test_io.c)
+    target_link_libraries(test_io PRIVATE xmpp_platform)
+    add_test(NAME xp_io COMMAND test_io)
+    xp_enable_warnings(test_io)
 endif()
