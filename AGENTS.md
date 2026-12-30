@@ -16,8 +16,11 @@ no remote. Two public headers, both installed: `include/xmpp_platform.h` and
   `xmpp-sqlite` does not use it (it keeps its private `xs_platform.c`).
 - **`xmpp_io.h` / `src/xp_io.c` (completion proactor):** opaque `xp_io` loop,
   `xp_listener`, `xp_stream` and `xp_timer` (no raw socket handles cross the
-  API). `xp_io_global_init`/`xp_io_global_cleanup` (WSAStartup/WSACleanup on
-  Windows, no-ops on POSIX). Callers submit `xp_io_accept`, `xp_io_connect`,
+  API except the additive `xp_io_adopt_stream` handoff below).
+  `xp_io_global_init`/`xp_io_global_cleanup` (WSAStartup/WSACleanup on
+  Windows, no-ops on POSIX; idempotent on one thread, call once before
+  creating threads/loops, not safe against concurrent calls). Callers submit
+  `xp_io_accept`, `xp_io_connect`,
   `xp_io_recv` (one outstanding recv per stream), `xp_io_send` (partial sends
   complete partial; one outstanding send per stream), `xp_io_close` and
   `xp_io_timer_add` with a `void *user` (`xp_io_shutdown_write(loop, stream)`
@@ -27,8 +30,23 @@ no remote. Two public headers, both installed: `include/xmpp_platform.h` and
   `OK`/`EOF`/`CANCELLED`/`ERROR` plus normalized `xp_io_error`); callbacks run
   synchronously and may submit new operations, close streams, stop or wake;
   `xp_io_run` still works while stopped so callers can drain. `xp_io_stop`,
-  `xp_io_stopped`, `xp_io_wake` (safe from another thread or handler) and
-  `xp_io_now_ms` (monotonic ms). `xp_io_listen` resolves wildcard/hostname/
+  `xp_io_stopped`, `xp_io_wake` and `xp_io_now_ms` (monotonic ms).
+  **Thread ownership:** one `xp_io` loop belongs to one thread; `xp_io_wake`
+  is the only `xp_io` call (besides global init/cleanup before threads) safe
+  from another thread or a handler, and the loop must outlive the call
+  (producers stop/join before `xp_io_destroy`). Wakes coalesce (a full
+  self-pipe/socket drops extra bytes while remaining readable), so consumers
+  drain their mailbox after every `xp_io_run` return; no cross-thread stream
+  calls. **Socket adoption:** additive `XP_IO_OP_ADOPT` and
+  `xp_io_error xp_io_adopt_stream(xp_io *loop, intptr_t sock, void *user)`
+  transfer ownership of an already-accepted POSIX fd/Windows SOCKET to the
+  loop's thread: valid input sets non-blocking + TCP_NODELAY, creates an
+  `xp_stream` and queues one immediate `ADOPT` completion (`OK` with stream,
+  or `ERROR` with `stream == NULL` and socket closed on setup/OOM failure).
+  `NULL` loop or null/negative/invalid socket returns `XP_IO_ERR_INVALID`
+  without taking ownership (caller still closes). The adopted stream has the
+  same recv/send/close contract as accept/connect and is freed by its `CLOSE`
+  completion or loop destroy. `xp_io_listen` resolves wildcard/hostname/
   literal hosts and binds all addresses dual-stack (`IPV6_V6ONLY`; port 0 picks
   one port shared by all families; any bind failure cleans up) and enumerates
   bound addresses via `xp_listener_address_count`/`xp_listener_address`.
@@ -45,7 +63,11 @@ no remote. Two public headers, both installed: `include/xmpp_platform.h` and
   `win-debug`, all with `XP_WARNINGS_AS_ERRORS=ON`. From the repo: `cmake --preset <p>`,
   `cmake --build --preset <p>`, `ctest --preset <p> --output-on-failure`
   (tests `xp_platform` — mutex + `xp_random_bytes` and `xp_wall_ms` smoke —
-  and `xp_io` — proactor contract, 2 total; focused adds `-R '^xp_io$'`);
+  and `xp_io` — proactor contract plus 100k-message SPSC ring + `xp_io_wake`
+  doorbell stress (100 synchronized wake/drain rounds), pipe-full wake burst,
+  close/stop/wake race, per-loop thread ownership/cross-thread wake, and
+  accept-thread socket handoff/adopt + error paths, 2 total; focused adds
+  `-R '^xp_io$'`);
   or run `../xmpp-build/scripts/run-tests.sh` / `run-tests.ps1`.
 - **Consumer pattern:** set `XMPP_PLATFORM_DIR` (default `../xmpp-platform`);
   guard with `if(NOT TARGET xmpp_platform)`, `XP_BUILD_TESTS` defaults ON only

@@ -21,14 +21,140 @@
 #endif
 #include <winsock2.h>
 #include <windows.h>
+typedef SOCKET test_sock_t;
+#define TEST_BAD_SOCK INVALID_SOCKET
+#define TEST_CLOSE_SOCK closesocket
+typedef int test_socklen_t;
+typedef DWORD (WINAPI *test_thread_fn)(LPVOID);
+typedef HANDLE test_thread_t;
+typedef volatile LONG64 test_atomic64;
 #else
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
+typedef int test_sock_t;
+#define TEST_BAD_SOCK (-1)
+#define TEST_CLOSE_SOCK close
+typedef socklen_t test_socklen_t;
+typedef void *(*test_thread_fn)(void *);
+typedef pthread_t test_thread_t;
+typedef _Atomic uint64_t test_atomic64;
 #endif
 
 static const char G_HELLO[] = "hello";
 static const char G_WORLD[] = "world";
+
+/* ------------------------------------------------------------------------- */
+/* Small test helpers: atomics, threads, SPSC ring, sleeps                   */
+/* ------------------------------------------------------------------------- */
+
+static uint64_t ta_load(const test_atomic64 *p)
+{
+#ifdef _WIN32
+    return (uint64_t)_InterlockedCompareExchange64((volatile LONG64 *)p, 0, 0);
+#else
+    return atomic_load_explicit((test_atomic64 *)p, memory_order_acquire);
+#endif
+}
+
+static void ta_store(test_atomic64 *p, uint64_t v)
+{
+#ifdef _WIN32
+    (void)InterlockedExchange64(p, (LONG64)v);
+#else
+    atomic_store_explicit(p, v, memory_order_release);
+#endif
+}
+
+static void test_yield(void)
+{
+#ifdef _WIN32
+    (void)SwitchToThread();
+#else
+    (void)sched_yield();
+#endif
+}
+
+static void test_sleep_ms(int ms)
+{
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    (void)nanosleep(&ts, NULL);
+#endif
+}
+
+static void test_thread_start(test_thread_t *th, test_thread_fn fn, void *arg)
+{
+#ifdef _WIN32
+    *th = CreateThread(NULL, 0, fn, arg, 0, NULL);
+    assert(*th != NULL);
+#else
+    assert(pthread_create(th, NULL, fn, arg) == 0);
+#endif
+}
+
+static void test_thread_join(test_thread_t th)
+{
+#ifdef _WIN32
+    assert(WaitForSingleObject(th, 30000) == WAIT_OBJECT_0);
+    assert(CloseHandle(th) != 0);
+#else
+    assert(pthread_join(th, NULL) == 0);
+#endif
+}
+
+static void test_wait_value(const test_atomic64 *p, uint64_t target, uint64_t limit_ms)
+{
+    uint64_t start = xp_io_now_ms(NULL);
+
+    while (ta_load(p) < target) {
+        assert(xp_io_now_ms(NULL) - start < limit_ms);
+        test_sleep_ms(1);
+    }
+}
+
+#define TEST_RING_CAP 1024U
+
+typedef struct {
+    uint64_t items[TEST_RING_CAP];
+    test_atomic64 head; /* consumer index */
+    test_atomic64 tail; /* producer index */
+} test_ring;
+
+static int test_ring_push(test_ring *r, uint64_t v)
+{
+    uint64_t tail = ta_load(&r->tail);
+    uint64_t head = ta_load(&r->head);
+
+    if (tail - head >= (uint64_t)TEST_RING_CAP) {
+        return 0;
+    }
+    r->items[tail % (uint64_t)TEST_RING_CAP] = v;
+    ta_store(&r->tail, tail + 1);
+    return 1;
+}
+
+static int test_ring_pop(test_ring *r, uint64_t *out)
+{
+    uint64_t head = ta_load(&r->head);
+    uint64_t tail = ta_load(&r->tail);
+
+    if (head == tail) {
+        return 0;
+    }
+    *out = r->items[head % (uint64_t)TEST_RING_CAP];
+    ta_store(&r->head, head + 1);
+    return 1;
+}
 
 static void pump_until(xp_io *loop, const int *done, xp_io_completion_fn cb, void *user)
 {
@@ -941,6 +1067,811 @@ static void test_close_ordering(void)
     xp_io_destroy(loop);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Wake doorbell: pipe-full burst, 100k SPSC ring items + 100 sync rounds    */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    int unexpected;
+} noop_ctx;
+
+static void noop_cb(void *user, const xp_io_completion *c)
+{
+    noop_ctx *ctx = (noop_ctx *)user;
+
+    (void)c;
+    ctx->unexpected++;
+}
+
+static void test_wake_burst(void)
+{
+    xp_io *loop = xp_io_create();
+    noop_ctx ctx;
+    int i;
+
+    assert(loop != NULL);
+    memset(&ctx, 0, sizeof ctx);
+    /* Fill the wakeup pipe/socket far past its capacity; extra wakes coalesce
+     * while the loop stays readable, so the next run drains and returns. */
+    for (i = 0; i < 100000; i++) {
+        xp_io_wake(loop);
+    }
+    assert(xp_io_run(loop, 100, noop_cb, &ctx) == 0);
+    assert(ctx.unexpected == 0);
+    assert(xp_io_run(loop, 1, noop_cb, &ctx) == 0);
+    assert(ctx.unexpected == 0);
+    xp_io_destroy(loop);
+}
+
+#define WAKE_MSG_TOTAL 100000U
+#define WAKE_SYNC_ROUNDS 100U
+#define WAKE_GUARD_MS 20000U
+
+typedef struct {
+    xp_io *loop;
+    test_ring ring;
+    test_atomic64 consumed;
+    test_atomic64 stop_producer;
+    uint64_t received;
+    uint64_t drain_runs;
+    int timed_out;
+} doorbell_ctx;
+
+typedef struct {
+    xp_io *loop;
+    test_ring *ring;
+    test_atomic64 *consumed;
+    test_atomic64 *stop;
+} doorbell_prod;
+
+static void doorbell_cb(void *user, const xp_io_completion *c)
+{
+    doorbell_ctx *ctx = (doorbell_ctx *)user;
+
+    assert(c->op == XP_IO_OP_TIMER);
+    assert(c->user == ctx);
+    ctx->timed_out = 1;
+    ta_store(&ctx->stop_producer, 1);
+    xp_io_stop(ctx->loop);
+}
+
+static int doorbell_push_wait(doorbell_prod *p, uint64_t v)
+{
+    while (!test_ring_push(p->ring, v)) {
+        if (ta_load(p->stop) != 0) {
+            return 0;
+        }
+        test_yield();
+    }
+    return 1;
+}
+
+static void doorbell_producer_main(doorbell_prod *p)
+{
+    uint64_t i;
+
+    /* 100 synchronized wake->drain rounds: each push must cause one wake and
+     * one drain of exactly that item before the producer continues. */
+    for (i = 0; i < (uint64_t)WAKE_SYNC_ROUNDS; i++) {
+        if (!doorbell_push_wait(p, i)) {
+            return;
+        }
+        xp_io_wake(p->loop);
+        while (ta_load(p->consumed) < i + 1) {
+            if (ta_load(p->stop) != 0) {
+                return;
+            }
+            test_yield();
+        }
+    }
+    /* Bulk stress: 100k ordered items total, one push + wake per item. */
+    for (; i < (uint64_t)WAKE_MSG_TOTAL; i++) {
+        if (!doorbell_push_wait(p, i)) {
+            return;
+        }
+        xp_io_wake(p->loop);
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI doorbell_producer_proc(LPVOID arg)
+{
+    doorbell_producer_main((doorbell_prod *)arg);
+    return 0;
+}
+#else
+static void *doorbell_producer_proc(void *arg)
+{
+    doorbell_producer_main((doorbell_prod *)arg);
+    return NULL;
+}
+#endif
+
+static uint64_t doorbell_drain(doorbell_ctx *ctx)
+{
+    uint64_t v;
+    uint64_t n = 0;
+
+    while (test_ring_pop(&ctx->ring, &v)) {
+        assert(v == ctx->received);
+        ctx->received++;
+        n++;
+    }
+    if (n > 0) {
+        ctx->drain_runs++;
+        ta_store(&ctx->consumed, ctx->received);
+    }
+    return n;
+}
+
+static void test_wake_doorbell(void)
+{
+    xp_io *loop = xp_io_create();
+    doorbell_ctx ctx;
+    doorbell_prod prod;
+    xp_timer *guard;
+    test_thread_t th;
+    uint64_t drained;
+
+    assert(loop != NULL);
+    memset(&ctx, 0, sizeof ctx);
+    ctx.loop = loop;
+    prod.loop = loop;
+    prod.ring = &ctx.ring;
+    prod.consumed = &ctx.consumed;
+    prod.stop = &ctx.stop_producer;
+    guard = xp_io_timer_add(loop, xp_io_now_ms(loop) + WAKE_GUARD_MS, &ctx);
+    assert(guard != NULL);
+    test_thread_start(&th, doorbell_producer_proc, &prod);
+
+    while (ctx.received < (uint64_t)WAKE_MSG_TOTAL && !ctx.timed_out) {
+        assert(xp_io_run(loop, -1, doorbell_cb, &ctx) == 0);
+        drained = doorbell_drain(&ctx);
+        if (ctx.received <= (uint64_t)WAKE_SYNC_ROUNDS) {
+            assert(drained == 1);
+        }
+    }
+    ta_store(&ctx.stop_producer, 1);
+    test_thread_join(th);
+    assert(!ctx.timed_out);
+    assert(ctx.received == (uint64_t)WAKE_MSG_TOTAL);
+    assert(ctx.drain_runs >= (uint64_t)WAKE_SYNC_ROUNDS);
+    xp_io_timer_cancel(loop, guard);
+    xp_io_destroy(loop);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Close/wake race: wakes keep arriving while a stream closes and loop stops */
+/* ------------------------------------------------------------------------- */
+
+#define RACE_MSG_TOTAL 20000U
+#define RACE_GUARD_MS 20000U
+
+typedef struct {
+    xp_io *loop;
+    test_ring ring;
+    test_atomic64 stop_producer;
+    xp_stream *server;
+    int received;
+    int timed_out;
+    int close_started;
+    int close_seen;
+    int close_count;
+    int stopped_once;
+    int unexpected_after_close;
+    int total_completions;
+} race_ctx;
+
+typedef struct {
+    xp_io *loop;
+    test_ring *ring;
+    test_atomic64 *stop;
+} race_prod;
+
+static void race_cb(void *user, const xp_io_completion *c)
+{
+    race_ctx *ctx = (race_ctx *)user;
+
+    if (ctx->close_seen) {
+        ctx->unexpected_after_close++;
+    }
+    if (c->op == XP_IO_OP_TIMER) {
+        assert(c->user == ctx);
+        ctx->timed_out = 1;
+        ta_store(&ctx->stop_producer, 1);
+        xp_io_stop(ctx->loop);
+    } else if (c->op == XP_IO_OP_CLOSE) {
+        assert(c->user == ctx);
+        assert(c->result == XP_IO_OK);
+        assert(c->error == XP_IO_ERR_NONE);
+        assert(c->stream == ctx->server);
+        assert(!ctx->close_seen);
+        ctx->close_seen = 1;
+        ctx->close_count++;
+    } else {
+        assert(0);
+    }
+    ctx->total_completions++;
+}
+
+static void race_producer_main(race_prod *p)
+{
+    uint64_t i;
+
+    for (i = 0; i < (uint64_t)RACE_MSG_TOTAL; i++) {
+        while (!test_ring_push(p->ring, i)) {
+            if (ta_load(p->stop) != 0) {
+                return;
+            }
+            test_yield();
+        }
+        xp_io_wake(p->loop);
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI race_producer_proc(LPVOID arg)
+{
+    race_producer_main((race_prod *)arg);
+    return 0;
+}
+#else
+static void *race_producer_proc(void *arg)
+{
+    race_producer_main((race_prod *)arg);
+    return NULL;
+}
+#endif
+
+static void test_close_wake_race(void)
+{
+    xp_io *loop = xp_io_create();
+    race_ctx ctx;
+    race_prod prod;
+    xp_io_error err = XP_IO_ERR_NONE;
+    xp_listener *listener;
+    xp_io_address addr;
+    ac_ctx ac;
+    xp_timer *guard;
+    test_thread_t th;
+    uint64_t v;
+
+    assert(loop != NULL);
+    listener = xp_io_listen(loop, "127.0.0.1", 0, 0, &err);
+    assert(listener != NULL);
+    memset(&addr, 0, sizeof addr);
+    assert(xp_listener_address(listener, 0, &addr) == 0);
+    memset(&ac, 0, sizeof ac);
+    ac.loop = loop;
+    ac.listener = listener;
+    ac.target = 1;
+    assert(xp_io_accept(loop, listener, &ac) == XP_IO_ERR_NONE);
+    assert(xp_io_connect(loop, "127.0.0.1", addr.port, &ac) == XP_IO_ERR_NONE);
+    pump_until(loop, &ac.done, ac_cb, &ac);
+    assert(ac.accepted == 1 && ac.connected == 1);
+
+    memset(&ctx, 0, sizeof ctx);
+    ctx.loop = loop;
+    ctx.server = ac.last_accepted;
+    prod.loop = loop;
+    prod.ring = &ctx.ring;
+    prod.stop = &ctx.stop_producer;
+    guard = xp_io_timer_add(loop, xp_io_now_ms(loop) + RACE_GUARD_MS, &ctx);
+    assert(guard != NULL);
+    test_thread_start(&th, race_producer_proc, &prod);
+
+    while ((ctx.received < (int)RACE_MSG_TOTAL || !ctx.close_seen) && !ctx.timed_out) {
+        if (ctx.received >= 5000 && !ctx.close_started) {
+            ctx.close_started = 1;
+            assert(xp_io_close(loop, ctx.server, &ctx) == XP_IO_ERR_NONE);
+        }
+        if (ctx.received >= (int)(RACE_MSG_TOTAL / 2U) && !ctx.stopped_once) {
+            ctx.stopped_once = 1;
+            xp_io_stop(loop);
+            assert(xp_io_stopped(loop) == 1);
+        }
+        assert(xp_io_run(loop, -1, race_cb, &ctx) == 0);
+        while (test_ring_pop(&ctx.ring, &v)) {
+            assert(v == (uint64_t)ctx.received);
+            ctx.received++;
+        }
+    }
+    ta_store(&ctx.stop_producer, 1);
+    test_thread_join(th);
+    assert(!ctx.timed_out);
+    assert(ctx.received == (int)RACE_MSG_TOTAL);
+    assert(ctx.close_started && ctx.close_seen);
+    assert(ctx.close_count == 1);
+    assert(ctx.unexpected_after_close == 0);
+    xp_io_timer_cancel(loop, guard);
+    {
+        int before = ctx.total_completions;
+        assert(xp_io_run(loop, 20, race_cb, &ctx) == 0);
+        assert(ctx.total_completions == before);
+        assert(ctx.unexpected_after_close == 0);
+    }
+    xp_io_destroy(loop);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Per-loop ownership: each thread owns its loop; only wake crosses threads  */
+/* ------------------------------------------------------------------------- */
+
+#define OWN_GUARD_MS 8000U
+
+typedef struct {
+    test_atomic64 loop_pub;
+    test_atomic64 in_run;
+    test_atomic64 stop;
+    test_atomic64 main_done;
+    test_atomic64 run_returns;
+    test_atomic64 processed;
+    test_ring ring;
+    xp_io *loop; /* owned/accessed only by the worker thread */
+    uint64_t received;
+    int timed_out;
+} own_ctx;
+
+static void own_cb(void *user, const xp_io_completion *c)
+{
+    own_ctx *ctx = (own_ctx *)user;
+
+    assert(c->op == XP_IO_OP_TIMER);
+    assert(c->user == ctx);
+    ctx->timed_out = 1;
+    ta_store(&ctx->stop, 1);
+    xp_io_stop(ctx->loop);
+}
+
+static void own_worker_main(own_ctx *ctx)
+{
+    xp_io *loop = xp_io_create();
+    xp_timer *guard;
+    uint64_t v;
+
+    assert(loop != NULL);
+    ctx->loop = loop;
+    ta_store(&ctx->loop_pub, (uint64_t)(uintptr_t)loop);
+    guard = xp_io_timer_add(loop, xp_io_now_ms(loop) + OWN_GUARD_MS, ctx);
+    assert(guard != NULL);
+
+    while (ta_load(&ctx->stop) == 0) {
+        ta_store(&ctx->in_run, 1);
+        assert(xp_io_run(loop, -1, own_cb, ctx) == 0);
+        ta_store(&ctx->in_run, 0);
+        ta_store(&ctx->run_returns, ta_load(&ctx->run_returns) + 1);
+        while (test_ring_pop(&ctx->ring, &v)) {
+            assert(v == ctx->received);
+            ctx->received++;
+            ta_store(&ctx->processed, ctx->received);
+        }
+    }
+    if (!ctx->timed_out) {
+        /* Keep the loop alive until the producer's final wake returns. */
+        uint64_t start = xp_io_now_ms(NULL);
+        while (ta_load(&ctx->main_done) == 0) {
+            assert(xp_io_now_ms(NULL) - start < 3000U);
+            test_yield();
+        }
+        xp_io_timer_cancel(loop, guard);
+    }
+    xp_io_destroy(loop);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI own_thread_proc(LPVOID arg)
+{
+    own_worker_main((own_ctx *)arg);
+    return 0;
+}
+#else
+static void *own_thread_proc(void *arg)
+{
+    own_worker_main((own_ctx *)arg);
+    return NULL;
+}
+#endif
+
+static void test_per_loop_ownership(void)
+{
+    own_ctx a;
+    own_ctx b;
+    test_thread_t ta;
+    test_thread_t tb;
+    xp_io *la;
+    xp_io *lb;
+    uint64_t i;
+
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    test_thread_start(&ta, own_thread_proc, &a);
+    test_thread_start(&tb, own_thread_proc, &b);
+    test_wait_value(&a.loop_pub, 1, 4000);
+    test_wait_value(&b.loop_pub, 1, 4000);
+    test_wait_value(&a.in_run, 1, 4000);
+    test_wait_value(&b.in_run, 1, 4000);
+    la = (xp_io *)(uintptr_t)ta_load(&a.loop_pub);
+    lb = (xp_io *)(uintptr_t)ta_load(&b.loop_pub);
+
+    assert(test_ring_push(&a.ring, 0));
+    xp_io_wake(la);
+    test_wait_value(&a.processed, 1, 4000);
+    test_sleep_ms(50);
+    assert(ta_load(&b.processed) == 0);
+    assert(ta_load(&b.run_returns) == 0);
+    assert(ta_load(&b.in_run) == 1);
+
+    assert(test_ring_push(&b.ring, 0));
+    xp_io_wake(lb);
+    test_wait_value(&b.processed, 1, 4000);
+    for (i = 1; i < 10; i++) {
+        assert(test_ring_push(&a.ring, i));
+        assert(test_ring_push(&b.ring, i));
+        xp_io_wake(la);
+        xp_io_wake(lb);
+    }
+    test_wait_value(&a.processed, 10, 4000);
+    test_wait_value(&b.processed, 10, 4000);
+
+    ta_store(&a.stop, 1);
+    xp_io_wake(la);
+    ta_store(&a.main_done, 1);
+    ta_store(&b.stop, 1);
+    xp_io_wake(lb);
+    ta_store(&b.main_done, 1);
+    test_thread_join(ta);
+    test_thread_join(tb);
+    assert(!a.timed_out && !b.timed_out);
+    assert(a.received == 10 && b.received == 10);
+}
+
+/* ------------------------------------------------------------------------- */
+/* xp_io_adopt_stream: raw accept thread hands socket to a worker loop       */
+/* ------------------------------------------------------------------------- */
+
+static int raw_send_all(test_sock_t s, const void *buf, size_t len)
+{
+    const char *p = (const char *)buf;
+    size_t off = 0;
+
+    while (off < len) {
+        int n = (int)send(s, p + off, (int)(len - off), 0);
+        if (n <= 0) {
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+typedef struct {
+    xp_io *loop;
+    test_atomic64 port;
+    test_atomic64 handoff_fd;
+    test_atomic64 handoff_ready;
+} acceptor_arg;
+
+static void acceptor_main(acceptor_arg *a)
+{
+    test_sock_t lfd;
+    test_sock_t cfd;
+    struct sockaddr_in sin;
+    test_socklen_t alen;
+    unsigned port;
+
+    lfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(lfd != TEST_BAD_SOCK);
+    memset(&sin, 0, sizeof sin);
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    assert(bind(lfd, (const struct sockaddr *)&sin,
+                (test_socklen_t)sizeof sin) == 0);
+    assert(listen(lfd, 4) == 0);
+    alen = (test_socklen_t)sizeof sin;
+    memset(&sin, 0, sizeof sin);
+    assert(getsockname(lfd, (struct sockaddr *)&sin, &alen) == 0);
+    port = (unsigned)ntohs(sin.sin_port);
+    assert(port > 0);
+    ta_store(&a->port, (uint64_t)port);
+    cfd = accept(lfd, NULL, NULL);
+    assert(cfd != TEST_BAD_SOCK);
+    TEST_CLOSE_SOCK(lfd);
+    ta_store(&a->handoff_fd, (uint64_t)(uintptr_t)cfd);
+    ta_store(&a->handoff_ready, 1);
+    xp_io_wake(a->loop);
+}
+
+typedef struct {
+    test_sock_t sock;
+} client_arg;
+
+static void client_main(client_arg *c)
+{
+    static const char ping[4] = {'P', 'I', 'N', 'G'};
+    char buf[4];
+    size_t off = 0;
+    int n;
+
+    assert(raw_send_all(c->sock, ping, 4) == 0);
+    memset(buf, 0, sizeof buf);
+    while (off < 4) {
+        n = (int)recv(c->sock, buf + off, (int)(4 - off), 0);
+        assert(n > 0);
+        off += (size_t)n;
+    }
+    assert(memcmp(buf, "PONG", 4) == 0);
+#ifdef _WIN32
+    assert(shutdown(c->sock, SD_SEND) == 0);
+#else
+    assert(shutdown(c->sock, SHUT_WR) == 0);
+#endif
+    n = (int)recv(c->sock, buf, (int)sizeof buf, 0);
+    assert(n == 0);
+    TEST_CLOSE_SOCK(c->sock);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI acceptor_proc(LPVOID arg)
+{
+    acceptor_main((acceptor_arg *)arg);
+    return 0;
+}
+
+static DWORD WINAPI client_proc(LPVOID arg)
+{
+    client_main((client_arg *)arg);
+    return 0;
+}
+#else
+static void *acceptor_proc(void *arg)
+{
+    acceptor_main((acceptor_arg *)arg);
+    return NULL;
+}
+
+static void *client_proc(void *arg)
+{
+    client_main((client_arg *)arg);
+    return NULL;
+}
+#endif
+
+typedef struct {
+    xp_io *loop;
+    xp_stream *stream;
+    int adopt_seen;
+    int adopt_count;
+    int recv_len;
+    int send_off;
+    int send_done;
+    int close_seen;
+    int close_count;
+    int close_done;
+    int timed_out;
+    int unexpected_after_close;
+    int total_completions;
+    char inbuf[8];
+} adopt_ctx;
+
+static void adopt_cb(void *user, const xp_io_completion *c)
+{
+    static const char pong[4] = {'P', 'O', 'N', 'G'};
+    adopt_ctx *ctx = (adopt_ctx *)user;
+
+    if (ctx->close_seen) {
+        ctx->unexpected_after_close++;
+    }
+    switch (c->op) {
+    case XP_IO_OP_ADOPT:
+        assert(c->user == ctx);
+        assert(c->result == XP_IO_OK);
+        assert(c->error == XP_IO_ERR_NONE);
+        assert(c->stream != NULL);
+        assert(c->listener == NULL);
+        assert(c->timer == NULL);
+        assert(c->bytes == 0);
+        assert(!ctx->adopt_seen);
+        ctx->adopt_seen = 1;
+        ctx->adopt_count++;
+        ctx->stream = c->stream;
+        assert(xp_io_recv(ctx->loop, ctx->stream, ctx->inbuf, 4, ctx) ==
+               XP_IO_ERR_NONE);
+        break;
+    case XP_IO_OP_RECV:
+        assert(c->user == ctx);
+        assert(c->stream == ctx->stream);
+        if (c->result == XP_IO_OK) {
+            assert(c->error == XP_IO_ERR_NONE);
+            assert(c->bytes > 0 && c->bytes <= (size_t)(4 - ctx->recv_len));
+            ctx->recv_len += (int)c->bytes;
+            if (ctx->recv_len < 4) {
+                assert(xp_io_recv(ctx->loop, ctx->stream,
+                                  ctx->inbuf + ctx->recv_len,
+                                  (size_t)(4 - ctx->recv_len), ctx) ==
+                       XP_IO_ERR_NONE);
+            } else {
+                assert(memcmp(ctx->inbuf, "PING", 4) == 0);
+                ctx->send_off = 0;
+                assert(xp_io_send(ctx->loop, ctx->stream, pong, 4, ctx) ==
+                       XP_IO_ERR_NONE);
+            }
+        } else if (c->result == XP_IO_EOF) {
+            assert(c->error == XP_IO_ERR_NONE);
+            assert(c->bytes == 0);
+            assert(ctx->recv_len == 4);
+            assert(ctx->send_done);
+            assert(xp_io_close(ctx->loop, ctx->stream, ctx) == XP_IO_ERR_NONE);
+        } else {
+            assert(0);
+        }
+        break;
+    case XP_IO_OP_SEND:
+        assert(c->user == ctx);
+        assert(c->stream == ctx->stream);
+        assert(c->result == XP_IO_OK);
+        assert(c->error == XP_IO_ERR_NONE);
+        assert(c->bytes > 0 && c->bytes <= (size_t)(4 - ctx->send_off));
+        ctx->send_off += (int)c->bytes;
+        if (ctx->send_off < 4) {
+            assert(xp_io_send(ctx->loop, ctx->stream, pong + ctx->send_off,
+                              (size_t)(4 - ctx->send_off), ctx) ==
+                   XP_IO_ERR_NONE);
+        } else {
+            ctx->send_done = 1;
+            assert(xp_io_recv(ctx->loop, ctx->stream, ctx->inbuf, 1, ctx) ==
+                   XP_IO_ERR_NONE);
+        }
+        break;
+    case XP_IO_OP_CLOSE:
+        assert(c->user == ctx);
+        assert(c->result == XP_IO_OK);
+        assert(c->error == XP_IO_ERR_NONE);
+        assert(c->stream == ctx->stream);
+        assert(c->bytes == 0);
+        assert(!ctx->close_seen);
+        ctx->close_seen = 1;
+        ctx->close_count++;
+        ctx->close_done = 1;
+        break;
+    case XP_IO_OP_TIMER:
+        assert(c->user == ctx);
+        ctx->timed_out = 1;
+        xp_io_stop(ctx->loop);
+        break;
+    default:
+        assert(0);
+        break;
+    }
+    ctx->total_completions++;
+}
+
+static void test_adopt_stream(void)
+{
+    xp_io *loop = xp_io_create();
+    acceptor_arg aa;
+    client_arg ca;
+    adopt_ctx ctx;
+    test_thread_t ath;
+    test_thread_t cth;
+    xp_timer *guard;
+    test_sock_t cs;
+    struct sockaddr_in sin;
+    uint64_t start;
+    unsigned port;
+
+    assert(loop != NULL);
+    memset(&aa, 0, sizeof aa);
+    memset(&ctx, 0, sizeof ctx);
+    aa.loop = loop;
+    ctx.loop = loop;
+    test_thread_start(&ath, acceptor_proc, &aa);
+
+    start = xp_io_now_ms(NULL);
+    while ((port = (unsigned)ta_load(&aa.port)) == 0) {
+        assert(xp_io_now_ms(NULL) - start < 5000U);
+        test_sleep_ms(1);
+    }
+
+    cs = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(cs != TEST_BAD_SOCK);
+    memset(&sin, 0, sizeof sin);
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = htons((unsigned short)port);
+    assert(connect(cs, (const struct sockaddr *)&sin,
+                   (test_socklen_t)sizeof sin) == 0);
+    ca.sock = cs;
+    test_thread_start(&cth, client_proc, &ca);
+
+    guard = xp_io_timer_add(loop, xp_io_now_ms(loop) + 10000U, &ctx);
+    assert(guard != NULL);
+    while (!ctx.close_done && !ctx.timed_out) {
+        if (ta_load(&aa.handoff_ready) != 0) {
+            test_sock_t cfd =
+                (test_sock_t)(uintptr_t)ta_load(&aa.handoff_fd);
+            ta_store(&aa.handoff_ready, 0);
+            assert(xp_io_adopt_stream(loop, (intptr_t)cfd, &ctx) ==
+                   XP_IO_ERR_NONE);
+        }
+        assert(xp_io_run(loop, -1, adopt_cb, &ctx) == 0);
+    }
+    assert(!ctx.timed_out);
+    xp_io_timer_cancel(loop, guard);
+    test_thread_join(ath);
+    test_thread_join(cth);
+    assert(ctx.adopt_count == 1);
+    assert(ctx.adopt_seen && ctx.stream != NULL);
+    assert(ctx.close_count == 1 && ctx.close_seen);
+    assert(ctx.unexpected_after_close == 0);
+    {
+        int before = ctx.total_completions;
+        assert(xp_io_run(loop, 20, adopt_cb, &ctx) == 0);
+        assert(ctx.total_completions == before);
+        assert(ctx.unexpected_after_close == 0);
+    }
+    xp_io_destroy(loop);
+}
+
+typedef struct {
+    int count;
+    xp_io_op op;
+    xp_io_result result;
+    xp_io_error error;
+    xp_stream *stream;
+    int listener_null;
+    int timer_null;
+} adopt_err_ctx;
+
+static void adopt_err_cb(void *user, const xp_io_completion *c)
+{
+    adopt_err_ctx *ctx = (adopt_err_ctx *)user;
+
+    assert(c->user == ctx);
+    ctx->count++;
+    ctx->op = c->op;
+    ctx->result = c->result;
+    ctx->error = c->error;
+    ctx->stream = c->stream;
+    ctx->listener_null = c->listener == NULL;
+    ctx->timer_null = c->timer == NULL;
+}
+
+static void test_adopt_errors(void)
+{
+    xp_io *loop = xp_io_create();
+    adopt_err_ctx ctx;
+    test_sock_t raw;
+
+    assert(loop != NULL);
+    memset(&ctx, 0, sizeof ctx);
+    assert(xp_io_adopt_stream(NULL, (intptr_t)3, &ctx) == XP_IO_ERR_INVALID);
+    assert(xp_io_adopt_stream(loop, 0, &ctx) == XP_IO_ERR_INVALID);
+    assert(xp_io_adopt_stream(loop, -1, &ctx) == XP_IO_ERR_INVALID);
+    assert(xp_io_run(loop, 10, adopt_err_cb, &ctx) == 0);
+    assert(ctx.count == 0);
+
+    /* Closed socket handle: valid input transfers ownership, setup fails,
+     * the socket is closed once (harmless EBADF/WSAENOTSOCK) and a single
+     * ERROR completion with stream == NULL is queued. */
+    raw = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(raw != TEST_BAD_SOCK);
+    TEST_CLOSE_SOCK(raw);
+    if ((intptr_t)raw > 0) {
+        assert(xp_io_adopt_stream(loop, (intptr_t)raw, &ctx) == XP_IO_ERR_NONE);
+        assert(xp_io_run(loop, 10, adopt_err_cb, &ctx) == 0);
+        assert(ctx.count == 1);
+        assert(ctx.op == XP_IO_OP_ADOPT);
+        assert(ctx.result == XP_IO_ERROR);
+        assert(ctx.error == XP_IO_ERR_SYSTEM);
+        assert(ctx.stream == NULL);
+        assert(ctx.listener_null && ctx.timer_null);
+        assert(xp_io_run(loop, 10, adopt_err_cb, &ctx) == 0);
+        assert(ctx.count == 1);
+    }
+    xp_io_destroy(loop);
+}
+
 int main(void)
 {
     assert(xp_io_global_init() == 0);
@@ -953,6 +1884,12 @@ int main(void)
     test_wake_thread();
     test_stop_and_drain();
     test_close_ordering();
+    test_wake_burst();
+    test_wake_doorbell();
+    test_close_wake_race();
+    test_per_loop_ownership();
+    test_adopt_stream();
+    test_adopt_errors();
 
     xp_io_global_cleanup();
     xp_io_global_cleanup();

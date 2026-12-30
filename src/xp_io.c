@@ -228,7 +228,8 @@ enum {
     XP_FREE_NONE = 0,
     XP_FREE_STREAM,
     XP_FREE_TIMER,
-    XP_FREE_CONNECT
+    XP_FREE_CONNECT,
+    XP_FREE_CPL_NODE
 };
 
 enum {
@@ -283,6 +284,7 @@ struct xp_stream {
     xp_cpl_node send_node;
 
     xp_cpl_node close_node;
+    xp_cpl_node adopt_node;
 };
 
 typedef struct xp_listener_sock {
@@ -724,6 +726,64 @@ xp_io_error xp_io_close(xp_io *loop, xp_stream *stream, void *user)
     c = xp_make_cpl(XP_IO_OP_CLOSE, XP_IO_OK, XP_IO_ERR_NONE, user);
     c.stream = stream;
     xp_cpl_enqueue(loop, &stream->close_node, &c, XP_FREE_STREAM, stream);
+    return XP_IO_ERR_NONE;
+}
+
+/* Queue an ADOPT failure completion when there is no xp_stream to carry the
+ * completion node (stream allocation failed). */
+static xp_io_error xp_adopt_fail_node(xp_io *loop, xp_io_error err, void *user)
+{
+    xp_cpl_node *node = (xp_cpl_node *)calloc(1, sizeof *node);
+    xp_io_completion c;
+
+    if (node == NULL) {
+        return XP_IO_ERR_NO_MEMORY;
+    }
+    c = xp_make_cpl(XP_IO_OP_ADOPT, XP_IO_ERROR, err, user);
+    xp_cpl_enqueue(loop, node, &c, XP_FREE_CPL_NODE, node);
+    return XP_IO_ERR_NONE;
+}
+
+xp_io_error xp_io_adopt_stream(xp_io *loop, intptr_t sock, void *user)
+{
+    xp_sock_t fd;
+    xp_stream *s;
+    xp_io_completion c;
+
+    if (loop == NULL) {
+        return XP_IO_ERR_INVALID;
+    }
+#ifdef _WIN32
+    if (sock <= 0 || (xp_sock_t)sock == INVALID_SOCKET) {
+        return XP_IO_ERR_INVALID;
+    }
+#else
+    if (sock <= 0) {
+        return XP_IO_ERR_INVALID;
+    }
+#endif
+    fd = (xp_sock_t)sock;
+    s = xp_stream_new(loop, fd);
+    if (s == NULL) {
+        xp_sock_close(fd);
+        if (xp_adopt_fail_node(loop, XP_IO_ERR_NO_MEMORY, user) != XP_IO_ERR_NONE) {
+            return XP_IO_ERR_NO_MEMORY;
+        }
+        return XP_IO_ERR_NONE;
+    }
+    if (xp_set_nonblocking(fd) != 0) {
+        xp_io_error err = xp_map_error(xp_sock_error());
+        xp_sock_close(fd);
+        s->fd = XP_BAD_SOCK;
+        s->fd_valid = 0;
+        c = xp_make_cpl(XP_IO_OP_ADOPT, XP_IO_ERROR, err, user);
+        xp_cpl_enqueue(loop, &s->adopt_node, &c, XP_FREE_STREAM, s);
+        return XP_IO_ERR_NONE;
+    }
+    xp_set_nodelay(fd);
+    c = xp_make_cpl(XP_IO_OP_ADOPT, XP_IO_OK, XP_IO_ERR_NONE, user);
+    c.stream = s;
+    xp_cpl_enqueue(loop, &s->adopt_node, &c, XP_FREE_NONE, NULL);
     return XP_IO_ERR_NONE;
 }
 
@@ -1668,6 +1728,8 @@ void xp_io_destroy(xp_io *loop)
             xp_connect_free((xp_connect *)node->free_ptr);
         } else if (node->free_type == XP_FREE_STREAM) {
             xp_stream_free((xp_stream *)node->free_ptr);
+        } else if (node->free_type == XP_FREE_CPL_NODE) {
+            free(node->free_ptr);
         }
         node = next;
     }
@@ -2033,6 +2095,8 @@ int xp_io_run(xp_io *loop, int timeout_ms, xp_io_completion_fn on_completion, vo
             xp_stream_free((xp_stream *)free_ptr);
         } else if (free_type == XP_FREE_CONNECT) {
             xp_connect_free((xp_connect *)free_ptr);
+        } else if (free_type == XP_FREE_CPL_NODE) {
+            free(free_ptr);
         }
     }
     return 0;

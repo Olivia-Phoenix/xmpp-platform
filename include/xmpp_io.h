@@ -21,7 +21,7 @@ typedef enum {
 } xp_io_error;
 typedef enum {
     XP_IO_OP_ACCEPT, XP_IO_OP_CONNECT, XP_IO_OP_RECV, XP_IO_OP_SEND,
-    XP_IO_OP_CLOSE, XP_IO_OP_TIMER
+    XP_IO_OP_CLOSE, XP_IO_OP_TIMER, XP_IO_OP_ADOPT
 } xp_io_op;
 
 typedef struct {
@@ -30,7 +30,8 @@ typedef struct {
     xp_io_error error;
     void *user;
     xp_listener *listener; /* ACCEPT: which listener completed */
-    xp_stream *stream;     /* ACCEPT/CONNECT: new stream on OK; RECV/SEND/CLOSE: stream */
+    xp_stream *stream;     /* ACCEPT/CONNECT/ADOPT: new stream on OK (NULL on ERROR);
+                            * RECV/SEND/CLOSE: stream */
     xp_timer *timer;       /* TIMER */
     size_t bytes;          /* RECV/SEND transferred */
 } xp_io_completion;
@@ -43,7 +44,8 @@ typedef struct {
     int family;
 } xp_io_address;
 
-/* Process-wide Winsock startup (no-op on POSIX). Idempotent. */
+/* Process-wide Winsock startup (no-op on POSIX). Idempotent on one thread;
+ * call once before creating loops/threads (not safe against concurrent calls). */
 int xp_io_global_init(void); /* 0 ok, -1 fail */
 void xp_io_global_cleanup(void);
 
@@ -58,7 +60,12 @@ int xp_io_run(xp_io *loop, int timeout_ms, xp_io_completion_fn on_completion, vo
 
 void xp_io_stop(xp_io *loop);   /* set stop flag and wake */
 int xp_io_stopped(const xp_io *loop);
-void xp_io_wake(xp_io *loop);   /* safe from another thread or handler */
+/* Doorbell: the only xp_io function (besides global init before threads) that
+ * may be called from another thread or a handler. The loop must outlive the
+ * call; producers stop and join before xp_io_destroy(). Wakes coalesce (a full
+ * self-pipe/socket drops extra bytes, leaving the loop readable); callers
+ * drain their mailbox after every xp_io_run return. */
+void xp_io_wake(xp_io *loop);
 uint64_t xp_io_now_ms(xp_io *loop); /* monotonic milliseconds */
 
 /* Install SIGINT/SIGTERM (POSIX) or console control (Windows) handlers that
@@ -92,6 +99,18 @@ xp_io_error xp_io_shutdown_write(xp_io *loop, xp_stream *stream);
  * completion (OK); no completion for the stream follows its CLOSE completion,
  * which is the last callback during which the xp_stream pointer is valid. */
 xp_io_error xp_io_close(xp_io *loop, xp_stream *stream, void *user);
+/* Adopt an already-accepted stream socket (POSIX fd or Windows SOCKET passed
+ * as intptr_t). Valid input transfers ownership of sock to loop: the library
+ * sets non-blocking + TCP_NODELAY, creates an xp_stream and queues one ADOPT
+ * completion (OK with the new stream; or ERROR with stream == NULL and the
+ * socket closed on setup/OOM failure). Returns XP_IO_ERR_INVALID for a NULL
+ * loop or a null/negative/invalid socket handle without taking ownership (the
+ * caller still closes sock). XP_IO_ERR_NO_MEMORY is only possible if the
+ * socket was valid and even the failure completion could not be allocated;
+ * the socket is closed and no completion follows. Call from the loop's owning
+ * thread. The adopted stream has the same recv/send/close contract as one
+ * returned by accept/connect. */
+xp_io_error xp_io_adopt_stream(xp_io *loop, intptr_t sock, void *user);
 
 /* Add a timer firing once when xp_io_now_ms(loop) >= deadline_ms.
  * Completion: TIMER with result OK. */
